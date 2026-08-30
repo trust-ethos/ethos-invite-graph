@@ -1,6 +1,21 @@
 import { useEffect, useRef, useState } from "preact/hooks";
 import { NetworkGraphData } from "../types/ethos.ts";
 
+// Avatar URLs come from the Ethos API and are therefore untrusted. Only plain
+// http(s) URLs are allowed as an <img src>; anything else (data:, blob:, or a
+// malformed value) is dropped so it can never reach the DOM as a live URL.
+function safeAvatarUrl(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0) return null;
+  try {
+    const parsed = new URL(value, globalThis.location?.href);
+    return parsed.protocol === "https:" || parsed.protocol === "http:"
+      ? parsed.toString()
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 interface NetworkVisualizationProps {
   profileId: number;
   isFullScreen?: boolean;
@@ -101,8 +116,10 @@ export default function NetworkVisualization(
           username: node.username || node.displayName ||
             `Profile ${node.profileId}`,
           level: node.level,
-          score: node.score || 0,
-          avatarUrl: node.avatarUrl,
+          // Scores arrive as untyped JSON; a non-numeric value would flow into SVG
+          // radius attributes and produce NaN geometry.
+          score: Number.isFinite(Number(node.score)) ? Number(node.score) : 0,
+          avatarUrl: safeAvatarUrl(node.avatarUrl),
         }));
 
         // Create a set of valid node IDs to filter edges
@@ -216,30 +233,46 @@ export default function NetworkVisualization(
           .style("align-items", "center")
           .style("justify-content", "center")
           .style("background", "#f0f0f0")
-          .html((d: any) => {
-            if (d.avatarUrl) {
-              return `<img src="${d.avatarUrl}" 
-                        style="width: 100%; height: 100%; object-fit: cover; border-radius: 50%;" 
-                        crossorigin="anonymous"
-                        loading="lazy"
-                        onerror="this.style.display='none'; this.nextSibling.style.display='flex';" />
-                      <div style="display: none; width: 100%; height: 100%; align-items: center; justify-content: center; font-size: ${
-                Math.max(12, imageSize(d) * 0.2)
-              }px; font-weight: bold; color: #666; background: ${
-                getScoreColor(d.score || 0)
-              }; border-radius: 50%;">
-                        ${d.score || "0"}
-                      </div>`;
-            } else {
-              // Fallback for no avatar - show score with colored background
-              return `<div style="width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; font-size: ${
-                Math.max(12, imageSize(d) * 0.25)
-              }px; font-weight: bold; color: #fff; background: ${
-                getScoreColor(d.score || 0)
-              }; border-radius: 50%;">
-                        ${d.score || "0"}
-                      </div>`;
-            }
+          // The node contents are built as DOM nodes instead of an HTML string.
+          // The previous implementation interpolated the API-supplied avatar URL
+          // and score into markup, so a value containing a quote could close the
+          // `src` attribute and add its own event-handler attribute, giving
+          // stored XSS through profile data this app does not control. Setting
+          // `src` and text through d3 keeps those values as data, and the error
+          // fallback is a listener rather than an inline `onerror` attribute
+          // (which also keeps the markup compatible with a strict CSP).
+          .each(function (d: any) {
+            const host = d3.select(this as any);
+            const fontScale = d.avatarUrl ? 0.2 : 0.25;
+
+            const fallback = host.append("xhtml:div")
+              .style("display", d.avatarUrl ? "none" : "flex")
+              .style("width", "100%")
+              .style("height", "100%")
+              .style("align-items", "center")
+              .style("justify-content", "center")
+              .style("font-size", `${Math.max(12, imageSize(d) * fontScale)}px`)
+              .style("font-weight", "bold")
+              .style("color", d.avatarUrl ? "#666" : "#fff")
+              .style("background", getScoreColor(d.score || 0))
+              .style("border-radius", "50%")
+              .text(String(d.score || 0));
+
+            if (!d.avatarUrl) return;
+
+            host.insert("xhtml:img", () => fallback.node() as any)
+              .attr("src", d.avatarUrl)
+              .attr("alt", "")
+              .attr("crossorigin", "anonymous")
+              .attr("loading", "lazy")
+              .style("width", "100%")
+              .style("height", "100%")
+              .style("object-fit", "cover")
+              .style("border-radius", "50%")
+              .on("error", function () {
+                d3.select(this as any).style("display", "none");
+                fallback.style("display", "flex");
+              });
           });
 
         // Add labels
