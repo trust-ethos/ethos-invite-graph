@@ -3,6 +3,26 @@ import { getCacheKey, getOrFetch } from "../../../utils/cache.ts";
 
 const ETHOS_API_BASE_V2 = "https://api.ethos.network/api/v2";
 
+// Traversal bounds. Without these a single request can fan out across the whole
+// invitation graph, issuing thousands of upstream Ethos API calls and holding the
+// server busy for minutes, which makes this endpoint a denial-of-service lever
+// against both this app and the upstream API.
+const DEFAULT_DEPTH = 3;
+const MAX_DEPTH = 4; // Highest value offered by the depth selector in islands/ProfileAnalysis.tsx
+const MAX_NODES = 2000;
+const MAX_EDGES = 5000;
+// Upper bound on paginated upstream requests per profile. A misbehaving or
+// changed upstream that keeps returning full pages would otherwise loop forever.
+const MAX_PAGES = 20;
+// Without a timeout a hung upstream connection keeps this request (and its share
+// of the server's connection pool) alive indefinitely.
+const UPSTREAM_TIMEOUT_MS = 10_000;
+
+// Ethos profile IDs are positive integers. Accepting anything Number() tolerates
+// (" 12", "1e5", "0x10", "-1") would let user input reach the upstream `userkey`
+// string and request bodies in unexpected shapes.
+const PROFILE_ID_PATTERN = /^[0-9]{1,15}$/;
+
 interface NetworkNode {
   id: string;
   profileId: number;
@@ -33,14 +53,21 @@ export const handler = async (
 ): Promise<Response> => {
   const profileId = ctx.params.profileId;
   const url = new URL(req.url);
-  const maxDepth = parseInt(url.searchParams.get("depth") || "3");
 
-  if (!profileId || isNaN(Number(profileId))) {
+  if (!profileId || !PROFILE_ID_PATTERN.test(profileId)) {
     return new Response(
       JSON.stringify({ error: "Valid profile ID is required" }),
       { status: 400, headers: { "Content-Type": "application/json" } },
     );
   }
+
+  // Clamp the client-supplied depth. `parseInt` alone returns NaN for junk input,
+  // and every `currentLevel > NaN` comparison is false, which silently disabled
+  // the depth limit and turned the traversal into a full-graph crawl.
+  const requestedDepth = Number(url.searchParams.get("depth") ?? DEFAULT_DEPTH);
+  const maxDepth = Number.isFinite(requestedDepth)
+    ? Math.min(Math.max(Math.trunc(requestedDepth), 0), MAX_DEPTH)
+    : DEFAULT_DEPTH;
 
   try {
     console.log(
@@ -57,6 +84,12 @@ export const handler = async (
       currentLevel: number,
     ): Promise<void> {
       if (currentLevel > maxDepth || processedProfiles.has(currentProfileId)) {
+        return;
+      }
+
+      // Stop expanding once the graph reaches the size the client can render.
+      // This bounds both memory and the number of upstream calls per request.
+      if (nodes.size >= MAX_NODES) {
         return;
       }
 
@@ -82,6 +115,7 @@ export const handler = async (
                   "X-Ethos-Client": "ethos-invite-graph@1.0.0",
                 },
                 body: JSON.stringify({ profileIds: [currentProfileId] }),
+                signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
               },
             );
 
@@ -113,12 +147,14 @@ export const handler = async (
             let offset = 0;
             const limit = 100;
             let hasMore = true;
+            let page = 0;
 
             console.log(
               `🔍 Starting paginated fetch for profile ${currentProfileId}`,
             );
 
-            while (hasMore) {
+            while (hasMore && page < MAX_PAGES) {
+              page++;
               const activitiesUrl = new URL(
                 `${ETHOS_API_BASE_V2}/activities/userkey`,
               );
@@ -140,14 +176,22 @@ export const handler = async (
                   "User-Agent": "EthosInviteGraph/1.0",
                   "X-Ethos-Client": "ethos-invite-graph@1.0.0",
                 },
+                signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
               });
 
               if (activitiesResponse.ok) {
                 const pageData = await activitiesResponse.json();
+                // The upstream shape is not guaranteed; a non-array body would make
+                // the spread below throw and abort the whole traversal.
+                if (!Array.isArray(pageData)) {
+                  console.log(
+                    `❌ Unexpected activities payload for profile ${currentProfileId}`,
+                  );
+                  hasMore = false;
+                  break;
+                }
                 console.log(
-                  `📊 Page ${
-                    offset / limit + 1
-                  }: Got ${pageData.length} results`,
+                  `📊 Page ${page}: Got ${pageData.length} results`,
                 );
                 allActivities.push(...pageData);
 
@@ -184,6 +228,12 @@ export const handler = async (
             if (activity.subject?.profileId) {
               const invitedProfileId = activity.subject.profileId;
 
+              // Stop once either bound is reached so the response stays a size the
+              // client can actually render and the upstream call count stays bounded.
+              if (edges.length >= MAX_EDGES || nodes.size >= MAX_NODES) {
+                break;
+              }
+
               // Add edge from current profile to invited profile
               edges.push({
                 source: `profile_${currentProfileId}`,
@@ -207,12 +257,19 @@ export const handler = async (
     // Start building from the root profile
     await buildNetwork(Number(profileId), 0);
 
+    // `Math.max(...emptyArray)` yields -Infinity, which JSON.stringify emits as
+    // null and the client then renders as a missing depth. Reduce instead so an
+    // empty graph reports depth 0, and so a large node list cannot overflow the
+    // argument limit of a spread call.
+    const observedMaxDepth = Array.from(nodes.values())
+      .reduce((deepest, node) => Math.max(deepest, node.level), 0);
+
     const networkData: NetworkGraphData = {
       nodes: Array.from(nodes.values()),
       edges,
       rootProfileId: Number(profileId),
       totalNodes: nodes.size,
-      maxDepth: Math.max(...Array.from(nodes.values()).map((n) => n.level)),
+      maxDepth: observedMaxDepth,
     };
 
     console.log(
@@ -227,13 +284,11 @@ export const handler = async (
     });
   } catch (error) {
     console.error("💥 Network build error:", error);
-    const errorMessage = error instanceof Error
-      ? error.message
-      : "Unknown error";
+    // The upstream message can carry Ethos API internals; keep it in the server
+    // log and return only a generic message to the caller.
     return new Response(
       JSON.stringify({
         error: "Failed to build network graph",
-        details: errorMessage,
       }),
       { status: 500, headers: { "Content-Type": "application/json" } },
     );
